@@ -1,0 +1,10 @@
+{
+  "name": "JANI",
+  "description": "JANI - Holographic bilingual personal AI assistant with offline knowledge, continuous voice control, Android automation, SQLite memory, and interactive 3D project workspace.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

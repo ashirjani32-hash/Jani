@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>JANI 3D Hologram Core</title>
+<style>
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 50% 48%, #09172e 0%, #030711 62%, #010308 100%);
+    font-family: system-ui, -apple-system, sans-serif;
+  }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #hud-overlay {
+    position: absolute; inset: 0; pointer-events: none;
+    display: flex; flex-direction: column; justify-content: space-between; padding: 10px 12px;
+  }
+  .hud-row { display: flex; justify-content: space-between; align-items: center; }
+  .pill {
+    font-size: 10px; letter-spacing: 1.4px; text-transform: uppercase; font-weight: 700;
+    color: #7df3ff; background: rgba(4, 14, 28, 0.72);
+    border: 1px solid rgba(0, 229, 255, 0.35); border-radius: 999px; padding: 4px 10px;
+    backdrop-filter: blur(4px);
+  }
+  .pill-gold { color: #ffd54f; border-color: rgba(255, 179, 0, 0.45); }
+  #hint { font-size: 10px; color: rgba(155, 205, 235, 0.75); letter-spacing: 0.5px; }
+</style>
+</head>
+<body>
+<canvas id="holoCanvas"></canvas>
+<div id="hud-overlay">
+  <div class="hud-row">
+    <span id="stateBadge" class="pill">CORE · IDLE</span>
+    <span id="modelBadge" class="pill pill-gold">HOLO CUBE</span>
+  </div>
+  <div class="hud-row">
+    <span id="hint">Drag to rotate · Pinch to zoom · Double-tap reset</span>
+    <span id="fpsBadge" class="pill">3D WEBGL</span>
+  </div>
+</div>
+
+<script>
+(function() {
+  const canvas = document.getElementById('holoCanvas');
+  const gl = canvas.getContext('webgl', { alpha: true, antialias: true }) ||
+             canvas.getContext('experimental-webgl', { alpha: true, antialias: true });
+  const stateBadge = document.getElementById('stateBadge');
+  const modelBadge = document.getElementById('modelBadge');
+
+  let width = 300, height = 300, dpr = Math.min(window.devicePixelRatio || 1, 2);
+  function resize() {
+    width = canvas.clientWidth || window.innerWidth;
+    height = canvas.clientHeight || window.innerHeight;
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+    if (gl) gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // State parameters controlled by Android Bridge
+  const holo = {
+    state: 'IDLE', // IDLE, LISTENING, PROCESSING, SPEAKING
+    voiceLevel: 0.0,
+    smoothLevel: 0.0,
+    primaryColor: [0.0, 0.90, 1.0],
+    secondaryColor: [1.0, 0.70, 0.0],
+    speedMultiplier: 1.0,
+    glowMultiplier: 1.0,
+    modelCategory: 'cube_core',
+    modelTitle: 'HOLO CUBE',
+    rotX: 0.42,
+    rotY: 0.62,
+    zoom: 4.35,
+    panX: 0.0,
+    panY: 0.0,
+    autoSpin: true,
+    time: 0
+  };
+
+  function hexToRgb(hex) {
+    const clean = (hex || '#00E5FF').replace('#', '');
+    if (clean.length !== 6) return [0, 0.9, 1];
+    return [
+      parseInt(clean.slice(0, 2), 16) / 255,
+      parseInt(clean.slice(2, 4), 16) / 255,
+      parseInt(clean.slice(4, 6), 16) / 255
+    ];
+  }
+
+  // Touch & Pointer Orbit/Zoom/Pan Controls
+  const pointers = new Map();
+  let lastPinchDist = 0;
+  let lastTapTime = 0;
+
+  canvas.addEventListener('pointerdown', (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const now = performance.now();
+    if (pointers.size === 1 && now - lastTapTime < 280) {
+      holo.rotX = 0.42; holo.rotY = 0.62; holo.zoom = 4.35; holo.panX = 0; holo.panY = 0; holo.autoSpin = true;
+    }
+    lastTapTime = now;
+    if (pointers.size === 2) {
+      const pts = Array.from(pointers.values());
+      lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    const prev = pointers.get(e.pointerId);
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointers.size === 1) {
+      holo.rotY += dx * 0.011;
+      holo.rotX = Math.max(-1.45, Math.min(1.45, holo.rotX + dy * 0.011));
+      holo.autoSpin = false;
+    } else if (pointers.size === 2) {
+      const pts = Array.from(pointers.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      if (lastPinchDist > 0) {
+        const delta = (lastPinchDist - dist) * 0.015;
+        holo.zoom = Math.max(2.1, Math.min(9.0, holo.zoom + delta));
+      }
+      lastPinchDist = dist;
+      holo.panX = Math.max(-1.5, Math.min(1.5, holo.panX + dx * 0.0025));
+      holo.panY = Math.max(-1.5, Math.min(1.5, holo.panY - dy * 0.0025));
+    }
+  });
+
+  function removePointer(e) {
+    pointers.delete(e.pointerId);
+    if (pointers.size < 2) lastPinchDist = 0;
+  }
+  canvas.addEventListener('pointerup', removePointer);
+  canvas.addEventListener('pointercancel', removePointer);
+
+  // Matrix math utilities
+  function mat4Identity() {
+    return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  }
+  function mat4Mul(a, b) {
+    const out = new Float32Array(16);
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+  function mat4Perspective(fovRad, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovRad / 2);
+    const nf = 1 / (near - far);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, 2 * far * near * nf, 0
+    ]);
+  }
+  function mat4Translate(x, y, z) {
+    const m = mat4Identity(); m[12] = x; m[13] = y; m[14] = z; return m;
+  }
+  function mat4RotateX(a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return new Float32Array([1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]);
+  }
+  function mat4RotateY(a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]);
+  }
+  function mat4RotateZ(a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return new Float32Array([c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]);
+  }
+  function mat4Scale(sx, sy, sz) {
+    return new Float32Array([sx,0,0,0, 0,sy,0,0, 0,0,sz,0, 0,0,0,1]);
+  }
+
+  // Shaders
+  const vsSource = `
+    attribute vec3 aPos;
+    attribute vec3 aNorm;
+    uniform mat4 uMvp;
+    uniform mat4 uModel;
+    varying vec3 vNorm;
+    varying vec3 vWorldPos;
+    void main() {
+      vec4 wp = uModel * vec4(aPos, 1.0);
+      vWorldPos = wp.xyz;
+      vNorm = normalize(mat3(uModel) * aNorm);
+      gl_Position = uMvp * vec4(aPos, 1.0);
+      gl_PointSize = 3.2;
+    }
+  `;
+
+  const fsSource = `
+    precision mediump float;
+    uniform vec3 uColor;
+    uniform float uAlpha;
+    uniform float uIsSolid;
+    uniform float uGlow;
+    varying vec3 vNorm;
+    varying vec3 vWorldPos;
+    void main() {
+      if (uIsSolid > 0.5) {
+        vec3 viewDir = normalize(vec3(0.0, 0.2, 4.5) - vWorldPos);
+        float fresnel = pow(1.0 - abs(dot(normalize(vNorm), viewDir)), 2.0);
+        float light = max(0.25, dot(normalize(vNorm), normalize(vec3(0.5, 0.8, 1.0))));
+        vec3 col = uColor * (0.42 + 0.58 * light) + uColor * fresnel * 0.9 * uGlow;
+        float alpha = clamp(uAlpha * (0.45 + fresnel * 0.75), 0.12, 0.95);
+        gl_FragColor = vec4(col, alpha);
+      } else {
+        gl_FragColor = vec4(uColor * (0.85 + 0.35 * uGlow), uAlpha);
+      }
+    }
+  `;
+
+  function compileShader(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    return s;
+  }
+
+  let program, aPos, aNorm, uMvp, uModel, uColor, uAlpha, uIsSolid, uGlow;
+  if (gl) {
+    const vs = compileShader(gl.VERTEX_SHADER, vsSource);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSource);
+    program = gl.createProgram();
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    gl.useProgram(program);
+
+    aPos = gl.getAttribLocation(program, 'aPos');
+    aNorm = gl.getAttribLocation(program, 'aNorm');
+    uMvp = gl.getUniformLocation(program, 'uMvp');
+    uModel = gl.getUniformLocation(program, 'uModel');
+    uColor = gl.getUniformLocation(program, 'uColor');
+    uAlpha = gl.getUniformLocation(program, 'uAlpha');
+    uIsSolid = gl.getUniformLocation(program, 'uIsSolid');
+    uGlow = gl.getUniformLocation(program, 'uGlow');
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.enable(gl.DEPTH_TEST);
+  }
+
+  // Geometry Builder helpers
+  function createMeshBuffers(verts, norms, triIndices, lineIndices) {
+    const vb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+
+    const nb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, nb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(norms), gl.STATIC_DRAW);
+
+    const ib = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(triIndices), gl.STATIC_DRAW);
+
+    const lb = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lb);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(lineIndices), gl.STATIC_DRAW);
+
+    return { vb, nb, ib, lb, triCount: triIndices.length, lineCount: lineIndices.length };
+  }
+
+  function addBox(out, cx, cy, cz, sx, sy, sz) {
+    const hx = sx/2, hy = sy/2, hz = sz/2;
+    const faces = [
+      [[0,0,1],  [-hx,-hy,hz], [hx,-hy,hz], [hx,hy,hz], [-hx,hy,hz]],
+      [[0,0,-1], [hx,-hy,-hz], [-hx,-hy,-hz], [-hx,hy,-hz], [hx,hy,-hz]],
+      [[0,1,0],  [-hx,hy,hz], [hx,hy,hz], [hx,hy,-hz], [-hx,hy,-hz]],
+      [[0,-1,0], [-hx,-hy,-hz], [hx,-hy,-hz], [hx,-hy,hz], [-hx,-hy,hz]],
+      [[1,0,0],  [hx,-hy,hz], [hx,-hy,-hz], [hx,hy,-hz], [hx,hy,hz]],
+      [[-1,0,0], [-hx,-hy,-hz], [-hx,-hy,hz], [-hx,hy,hz], [-hx,hy,-hz]]
+    ];
+    for (const f of faces) {
+      const base = out.verts.length / 3;
+      const n = f[0];
+      for (let i = 1; i <= 4; i++) {
+        out.verts.push(f[i][0] + cx, f[i][1] + cy, f[i][2] + cz);
+        out.norms.push(n[0], n[1], n[2]);
+      }
+      out.tris.push(base, base+1, base+2, base, base+2, base+3);
+      out.lines.push(base, base+1, base+1, base+2, base+2, base+3, base+3, base);
+    }
+  }
+
+  function addCylinder(out, cx, cy, cz, rTop, rBot, h, segs, axis) {
+    const base = out.verts.length / 3;
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      if (axis === 'z') {
+        out.verts.push(cx + ca*rTop, cy + sa*rTop, cz + h/2);
+        out.norms.push(ca, sa, 0);
+        out.verts.push(cx + ca*rBot, cy + sa*rBot, cz - h/2);
+        out.norms.push(ca, sa, 0);
+      } else {
+        out.verts.push(cx + ca*rTop, cy + h/2, cz + sa*rTop);
+        out.norms.push(ca, 0, sa);
+        out.verts.push(cx + ca*rBot, cy - h/2, cz + sa*rBot);
+        out.norms.push(ca, 0, sa);
+      }
+    }
+    for (let i = 0; i < segs; i++) {
+      const p = base + i * 2;
+      out.tris.push(p, p+1, p+3, p, p+3, p+2);
+      out.lines.push(p, p+2, p+1, p+3, p, p+1);
+    }
+  }
+
+  function addRing(out, radius, thickness, segs) {
+    const base = out.verts.length / 3;
+    const rIn = radius - thickness, rOut = radius + thickness;
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      out.verts.push(ca * rIn, 0, sa * rIn);
+      out.norms.push(0, 1, 0);
+      out.verts.push(ca * rOut, 0, sa * rOut);
+      out.norms.push(0, 1, 0);
+    }
+    for (let i = 0; i < segs; i++) {
+      const p = base + i * 2;
+      out.tris.push(p, p+1, p+3, p, p+3, p+2);
+      out.lines.push(p, p+2, p+1, p+3);
+    }
+  }
+
+  function buildCategoryScene(category) {
+    const primary = { verts: [], norms: [], tris: [], lines: [] };
+    const accent = { verts: [], norms: [], tris: [], lines: [] };
+
+    if (category === 'flying_car') {
+      // Sleek futuristic flying car chassis + glass canopy + 4 anti-grav pods + wings
+      addBox(primary, 0, 0.0, 0, 1.85, 0.34, 0.84);
+      addBox(primary, -0.1, 0.28, 0, 0.95, 0.28, 0.62);
+      addBox(primary, 0.85, -0.05, 0, 0.45, 0.16, 0.72);
+      addBox(primary, -0.75, 0.18, 0, 0.25, 0.08, 1.05); // rear wing
+      // 4 hover thruster rings
+      addCylinder(accent, 0.62, -0.22, 0.56, 0.26, 0.22, 0.12, 16, 'y');
+      addCylinder(accent, 0.62, -0.22, -0.56, 0.26, 0.22, 0.12, 16, 'y');
+      addCylinder(accent, -0.62, -0.22, 0.56, 0.26, 0.22, 0.12, 16, 'y');
+      addCylinder(accent, -0.62, -0.22, -0.56, 0.26, 0.22, 0.12, 16, 'y');
+      addBox(accent, -0.98, 0.02, 0.22, 0.14, 0.12, 0.18);
+      addBox(accent, -0.98, 0.02, -0.22, 0.14, 0.12, 0.18);
+    } else if (category === 'building') {
+      // Futuristic stepped holographic tower + spire + skybridge
+      addBox(primary, 0, -0.65, 0, 1.3, 0.45, 1.3);
+      addBox(primary, 0, -0.05, 0, 0.95, 0.85, 0.95);
+      addBox(primary, 0, 0.65, 0, 0.60, 0.65, 0.60);
+      addCylinder(accent, 0, 1.25, 0, 0.03, 0.18, 0.75, 12, 'y');
+      addBox(accent, 0, 0.2, 0, 1.4, 0.06, 0.25);
+      addRing(accent, 1.05, 0.03, 36);
+    } else if (category === 'interior') {
+      // Architectural 3D room cutaway
+      addBox(primary, 0, -0.6, 0, 2.0, 0.08, 1.6); // floor
+      addBox(primary, 0, 0.1, -0.76, 2.0, 1.4, 0.08); // back wall
+      addBox(primary, -0.96, 0.1, 0, 0.08, 1.4, 1.6); // left wall
+      addBox(accent, 0, -0.25, 0.05, 0.85, 0.08, 0.52); // holo table
+      addBox(accent, 0.45, -0.35, -0.4, 0.65, 0.38, 0.35); // sofa
+      addBox(accent, 0, 0.28, -0.68, 1.1, 0.55, 0.04); // wall screen
+    } else if (category === 'rocket') {
+      addCylinder(primary, 0, 0.0, 0, 0.28, 0.34, 1.25, 20, 'y');
+      addCylinder(primary, 0, 0.85, 0, 0.02, 0.28, 0.55, 20, 'y');
+      addBox(accent, 0.36, -0.45, 0, 0.28, 0.45, 0.06);
+      addBox(accent, -0.36, -0.45, 0, 0.28, 0.45, 0.06);
+      addBox(accent, 0, -0.45, 0.36, 0.06, 0.45, 0.28);
+      addBox(accent, 0, -0.45, -0.36, 0.06, 0.45, 0.28);
+      addCylinder(accent, 0, -0.82, 0, 0.24, 0.06, 0.45, 16, 'y');
+    } else if (category === 'dna') {
+      const steps = 16;
+      for (let i = 0; i < steps; i++) {
+        const y = -1.05 + (i / (steps - 1)) * 2.1;
+        const ang = i * 0.55;
+        const x1 = Math.cos(ang) * 0.55, z1 = Math.sin(ang) * 0.55;
+        const x2 = -x1, z2 = -z1;
+        addBox(primary, x1, y, z1, 0.16, 0.14, 0.16);
+        addBox(primary, x2, y, z2, 0.16, 0.14, 0.16);
+        addBox(accent, 0, y, 0, Math.abs(x1)*2, 0.05, 0.05);
+      }
+    } else if (category === 'atom') {
+      addBox(accent, 0, 0, 0, 0.35, 0.35, 0.35);
+      addBox(primary, 0.12, 0.12, 0, 0.24, 0.24, 0.24);
+      addRing(primary, 1.15, 0.035, 48);
+      addRing(accent, 1.38, 0.03, 48);
+    } else if (category === 'drone') {
+      addBox(primary, 0, 0, 0, 0.65, 0.22, 0.42);
+      addBox(primary, 0, 0, 0, 1.65, 0.07, 0.12);
+      addBox(primary, 0, 0, 0, 0.12, 0.07, 1.65);
+      addCylinder(accent, 0.78, 0.12, 0.78, 0.34, 0.34, 0.04, 18, 'y');
+      addCylinder(accent, -0.78, 0.12, 0.78, 0.34, 0.34, 0.04, 18, 'y');
+      addCylinder(accent, 0.78, 0.12, -0.78, 0.34, 0.34, 0.04, 18, 'y');
+      addCylinder(accent, -0.78, 0.12, -0.78, 0.34, 0.34, 0.04, 18, 'y');
+    } else if (category === 'robot') {
+      addBox(primary, 0, 0.78, 0, 0.44, 0.40, 0.40); // head
+      addBox(accent, 0, 0.80, 0.21, 0.32, 0.10, 0.04); // visor
+      addBox(primary, 0, 0.15, 0, 0.75, 0.72, 0.44); // torso
+      addCylinder(accent, 0, 0.22, 0.23, 0.16, 0.16, 0.06, 18, 'z'); // arc core
+      addBox(primary, -0.56, 0.12, 0, 0.22, 0.68, 0.22); // left arm
+      addBox(primary, 0.56, 0.12, 0, 0.22, 0.68, 0.22); // right arm
+      addBox(primary, -0.22, -0.55, 0, 0.24, 0.62, 0.26);
+      addBox(primary, 0.22, -0.55, 0, 0.24, 0.62, 0.26);
+    } else {
+      // Default JANI Holographic Glass Cube + Inner Core + Gold Orbital Rings
+      addBox(primary, 0, 0, 0, 1.28, 1.28, 1.28);
+      addBox(primary, 0, 0, 0, 0.68, 0.68, 0.68);
+      addBox(accent, 0, 0, 0, 0.30, 0.30, 0.30);
+    }
+
+    const ringOuter = { verts: [], norms: [], tris: [], lines: [] };
+    addRing(ringOuter, 1.32, 0.045, 64);
+
+    const ringInner = { verts: [], norms: [], tris: [], lines: [] };
+    addRing(ringInner, 1.06, 0.025, 56);
+
+    return {
+      primary: createMeshBuffers(primary.verts, primary.norms, primary.tris, primary.lines),
+      accent: createMeshBuffers(accent.verts, accent.norms, accent.tris, accent.lines),
+      ringOuter: createMeshBuffers(ringOuter.verts, ringOuter.norms, ringOuter.tris, ringOuter.lines),
+      ringInner: createMeshBuffers(ringInner.verts, ringInner.norms, ringInner.tris, ringInner.lines)
+    };
+  }
+
+  // Particle cloud buffer
+  const particleCount = 120;
+  const particleVerts = [];
+  const particleNorms = [];
+  for (let i = 0; i < particleCount; i++) {
+    const phi = Math.acos(1 - 2 * (i + 0.5) / particleCount);
+    const theta = Math.PI * (1 + Math.sqrt(5)) * i;
+    const rad = 1.45 + (i % 5) * 0.14;
+    particleVerts.push(
+      rad * Math.sin(phi) * Math.cos(theta),
+      rad * Math.cos(phi),
+      rad * Math.sin(phi) * Math.sin(theta)
+    );
+    particleNorms.push(0, 1, 0);
+  }
+  let particleBuffer = null;
+  if (gl) {
+    particleBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, particleBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(particleVerts), gl.STATIC_DRAW);
+  }
+
+  let sceneMeshes = gl ? buildCategoryScene(holo.modelCategory) : null;
+
+  function drawMesh(mesh, modelMat, vpMat, color, alpha, drawSolid, drawWire, glow) {
+    const mvp = mat4Mul(vpMat, modelMat);
+    gl.uniformMatrix4fv(uMvp, false, mvp);
+    gl.uniformMatrix4fv(uModel, false, modelMat);
+    gl.uniform3fv(uColor, color);
+    gl.uniform1f(uGlow, glow);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vb);
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.nb);
+    gl.enableVertexAttribArray(aNorm);
+    gl.vertexAttribPointer(aNorm, 3, gl.FLOAT, false, 0, 0);
+
+    if (drawSolid && mesh.triCount > 0) {
+      gl.uniform1f(uIsSolid, 1.0);
+      gl.uniform1f(uAlpha, alpha);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.ib);
+      gl.drawElements(gl.TRIANGLES, mesh.triCount, gl.UNSIGNED_SHORT, 0);
+    }
+    if (drawWire && mesh.lineCount > 0) {
+      gl.uniform1f(uIsSolid, 0.0);
+      gl.uniform1f(uAlpha, Math.min(1.0, alpha + 0.38));
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.lb);
+      gl.drawElements(gl.LINES, mesh.lineCount, gl.UNSIGNED_SHORT, 0);
+    }
+  }
+
+  let lastFrame = performance.now();
+  function render(now) {
+    const dt = Math.min(0.05, (now - lastFrame) / 1000);
+    lastFrame = now;
+    holo.time += dt;
+    holo.smoothLevel += (holo.voiceLevel - holo.smoothLevel) * 0.24;
+
+    if (gl && sceneMeshes) {
+      gl.clearColor(0.0, 0.0, 0.0, 0.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      const stateSpeed = holo.state === 'PROCESSING' ? 2.4 :
+                         holo.state === 'SPEAKING' ? 1.55 :
+                         holo.state === 'LISTENING' ? 1.25 : 0.65;
+      if (holo.autoSpin) {
+        holo.rotY += dt * 0.55 * stateSpeed * holo.speedMultiplier;
+      }
+
+      const aspect = Math.max(0.5, width / Math.max(1, height));
+      const proj = mat4Perspective(45 * Math.PI / 180, aspect, 0.1, 40.0);
+      const view = mat4Mul(
+        mat4Translate(holo.panX, holo.panY, -holo.zoom),
+        mat4Mul(mat4RotateX(holo.rotX), mat4RotateY(holo.rotY))
+      );
+      const vp = mat4Mul(proj, view);
+
+      const pulse = 1.0 + holo.smoothLevel * 0.22 + (holo.state === 'LISTENING' ? 0.05 * Math.sin(holo.time * 5.0) : 0.02 * Math.sin(holo.time * 2.0));
+      const glow = holo.glowMultiplier * (1.0 + holo.smoothLevel * 0.85);
+
+      const coreMat = mat4Scale(pulse, pulse, pulse);
+      const primaryColor = holo.state === 'LISTENING'
+        ? [0.10, 0.72, 1.0]
+        : holo.primaryColor;
+
+      // Primary transparent holographic geometry
+      drawMesh(sceneMeshes.primary, coreMat, vp, primaryColor, 0.42 + holo.smoothLevel * 0.25, true, true, glow);
+
+      // Accent gold/core geometry
+      const accentPulse = 1.0 + holo.smoothLevel * 0.32;
+      drawMesh(sceneMeshes.accent, mat4Scale(accentPulse, accentPulse, accentPulse), vp, holo.secondaryColor, 0.62, true, true, glow);
+
+      // Rotating Gold Orbital Rings
+      const r1Mat = mat4Mul(
+        mat4RotateZ(0.45 + holo.time * 0.45 * stateSpeed * holo.speedMultiplier),
+        mat4RotateX(0.75 + holo.time * 0.35 * stateSpeed)
+      );
+      drawMesh(sceneMeshes.ringOuter, r1Mat, vp, holo.secondaryColor, 0.78, true, true, glow);
+
+      const r2Mat = mat4Mul(
+        mat4RotateY(holo.time * 0.8 * stateSpeed * holo.speedMultiplier),
+        mat4RotateX(-0.92 + Math.sin(holo.time) * 0.15)
+      );
+      drawMesh(sceneMeshes.ringInner, r2Mat, vp, primaryColor, 0.68, true, true, glow);
+
+      // Orbiting Holographic Particles
+      const pMat = mat4Mul(
+        mat4RotateY(-holo.time * 0.35 * stateSpeed),
+        mat4Scale(1.0 + holo.smoothLevel * 0.28, 1.0 + holo.smoothLevel * 0.28, 1.0 + holo.smoothLevel * 0.28)
+      );
+      gl.uniformMatrix4fv(uMvp, false, mat4Mul(vp, pMat));
+      gl.uniformMatrix4fv(uModel, false, pMat);
+      gl.uniform3fv(uColor, holo.state === 'SPEAKING' ? holo.secondaryColor : primaryColor);
+      gl.uniform1f(uIsSolid, 0.0);
+      gl.uniform1f(uAlpha, 0.45 + holo.smoothLevel * 0.45);
+      gl.uniform1f(uGlow, glow);
+      gl.bindBuffer(gl.ARRAY_BUFFER, particleBuffer);
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.POINTS, 0, particleCount);
+    }
+
+    requestAnimationFrame(render);
+  }
+  requestAnimationFrame(render);
+
+  window.JaniHolo = {
+    setState: function(state, level) {
+      holo.state = state || 'IDLE';
+      holo.voiceLevel = Math.max(0, Math.min(1, Number(level) || 0));
+      stateBadge.textContent = 'CORE · ' + holo.state;
+    },
+    setConfig: function(primaryHex, secondaryHex, speed, glow) {
+      holo.primaryColor = hexToRgb(primaryHex);
+      holo.secondaryColor = hexToRgb(secondaryHex);
+      holo.speedMultiplier = Math.max(0.2, Math.min(3.5, Number(speed) || 1.0));
+      holo.glowMultiplier = Math.max(0.3, Math.min(2.0, Number(glow) || 1.0));
+    },
+    loadModel: function(category, primaryHex, accentHex, title) {
+      holo.modelCategory = category || 'cube_core';
+      if (primaryHex) holo.primaryColor = hexToRgb(primaryHex);
+      if (accentHex) holo.secondaryColor = hexToRgb(accentHex);
+      holo.modelTitle = (title || holo.modelCategory).toUpperCase().slice(0, 22);
+      modelBadge.textContent = holo.modelTitle;
+      holo.autoSpin = true;
+      if (gl) sceneMeshes = buildCategoryScene(holo.modelCategory);
+    },
+    resetCamera: function() {
+      holo.rotX = 0.42; holo.rotY = 0.62; holo.zoom = 4.35; holo.panX = 0; holo.panY = 0; holo.autoSpin = true;
+    }
+  };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">JANI</string>
+    <string name="jani_service_channel_name">JANI Voice Core</string>
+    <string name="jani_service_channel_desc">Continuous holographic voice assistant and background listening service</string>
+    <string name="jani_notif_listener_label">JANI Notification Bridge</string>
+    <string name="cd_hologram_box">Interactive 3D holographic workspace</string>
+    <string name="cd_mic_toggle">Toggle continuous voice listening</string>
+    <string name="cd_send_command">Send command to JANI</string>
+    <string name="cd_stop_speaking">Stop JANI speech</string>
+</resources>
